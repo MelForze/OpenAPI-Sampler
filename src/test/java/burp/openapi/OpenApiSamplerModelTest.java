@@ -416,8 +416,9 @@ final class OpenApiSamplerModelTest
     void selectedOperationsCanReplaceServer()
     {
         OpenApiSamplerModel model = new OpenApiSamplerModel();
-        model.load(singleGetSpec("https://api.example", "/users", "users", "Users"), "https://api.example/openapi.json");
-        model.load(singleGetSpec("https://api.example", "/orders", "orders", "Orders"), "https://api.example/openapi.json");
+        OpenAPI spec = singleGetSpec("https://api.example", "/users", "users", "Users");
+        spec.getPaths().addPathItem("/orders", new PathItem().get(new Operation().operationId("orders")));
+        model.load(spec, "https://api.example/openapi.json");
 
         int updated = model.replaceServer(model.operations(), "http://127.0.0.1:18080/");
 

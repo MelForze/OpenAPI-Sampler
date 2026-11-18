@@ -17,6 +17,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -33,6 +34,7 @@ public final class OpenApiSamplerModel
     private final List<String> availableServers = new ArrayList<>();
     private final LinkedHashMap<String, SourceContext> sources = new LinkedHashMap<>();
     private final LinkedHashMap<String, LinkedHashSet<String>> serversBySource = new LinkedHashMap<>();
+    private final Map<String, String> fingerprintsBySource = new LinkedHashMap<>();
 
     public synchronized OpenAPI openAPI()
     {
@@ -126,6 +128,7 @@ public final class OpenApiSamplerModel
         availableServers.clear();
         sources.clear();
         serversBySource.clear();
+        fingerprintsBySource.clear();
     }
 
     public synchronized void load(OpenAPI parsedOpenApi, String source)
@@ -135,50 +138,66 @@ public final class OpenApiSamplerModel
 
     public synchronized void load(OpenAPI parsedOpenApi, String source, String sourceLabel)
     {
+        load(parsedOpenApi, source, sourceLabel, null);
+    }
+
+    synchronized ImportResult load(OpenAPI parsedOpenApi, String source, String sourceLabel, String fingerprint)
+    {
         Objects.requireNonNull(parsedOpenApi, "parsedOpenApi must not be null");
 
-        this.openAPI = parsedOpenApi;
-        this.sourceLocation = source;
         String normalizedSourceLabel = Utils.coalesce(sourceLabel, source, "unknown source");
         String sourceId = sourceId(source, normalizedSourceLabel);
-        SourceContext sourceContext = new SourceContext(sourceId, normalizedSourceLabel, source);
-        sources.putIfAbsent(sourceId, sourceContext);
-        serversBySource.computeIfAbsent(sourceId, ignored -> new LinkedHashSet<>());
-
-        final Set<String> existingOperationKeys = new LinkedHashSet<>();
-        for (OperationContext existing : operations)
+        if (fingerprint != null && fingerprint.equals(fingerprintsBySource.get(sourceId)))
         {
-            if (existing == null)
-            {
-                continue;
-            }
-            if (sourceId.equals(existing.sourceId()))
-            {
-                existingOperationKeys.add(operationKey(existing));
-            }
+            return new ImportResult(false, true, 0);
         }
 
+        List<OperationContext> imported = flattenOperations(parsedOpenApi, source, normalizedSourceLabel, sourceId);
+        boolean updated = sources.containsKey(sourceId);
+        this.openAPI = parsedOpenApi;
+        this.sourceLocation = source;
+        sources.put(sourceId, new SourceContext(sourceId, normalizedSourceLabel, source));
+        if (fingerprint != null)
+        {
+            fingerprintsBySource.put(sourceId, fingerprint);
+        }
+        else
+        {
+            fingerprintsBySource.remove(sourceId);
+        }
+        operations.removeIf(operation -> sourceId.equals(operation.sourceId()));
+        operations.addAll(imported);
+        operations.sort((a, b) -> {
+            int byPath = a.path().compareToIgnoreCase(b.path());
+            if (byPath != 0)
+            {
+                return byPath;
+            }
+            int byMethod = a.method().compareToIgnoreCase(b.method());
+            if (byMethod != 0)
+            {
+                return byMethod;
+            }
+            return a.serversAsString().compareToIgnoreCase(b.serversAsString());
+        });
+
+        recalculateIndexes();
+        return new ImportResult(updated, false, imported.size());
+    }
+
+    private List<OperationContext> flattenOperations(OpenAPI parsedOpenApi, String source, String sourceLabel, String sourceId)
+    {
+        if (parsedOpenApi.getPaths() == null || parsedOpenApi.getPaths().isEmpty())
+        {
+            return List.of();
+        }
+        List<OperationContext> imported = new ArrayList<>();
         final String sourceDefaultServer = defaultServerFromSource(source);
         final LinkedHashSet<String> globalServers = collectResolvedServers(parsedOpenApi.getServers(), source);
         if (globalServers.isEmpty())
         {
             globalServers.add(sourceDefaultServer);
         }
-        LinkedHashSet<String> sourceServers = serversBySource.computeIfAbsent(sourceId, ignored -> new LinkedHashSet<>());
-        for (String server : globalServers)
-        {
-            if (Utils.nonBlank(server))
-            {
-                sourceServers.add(server);
-            }
-        }
-        recalculateAvailableServers();
-
-        if (parsedOpenApi.getPaths() == null || parsedOpenApi.getPaths().isEmpty())
-        {
-            return;
-        }
-
         for (Map.Entry<String, PathItem> pathEntry : parsedOpenApi.getPaths().entrySet())
         {
             final String path = pathEntry.getKey();
@@ -229,9 +248,9 @@ public final class OpenApiSamplerModel
 
                 for (String rowServer : rowServers)
                 {
-                    OperationContext operationContext = new OperationContext(
+                    imported.add(new OperationContext(
                             sourceId,
-                            normalizedSourceLabel,
+                            sourceLabel,
                             source,
                             httpMethod.name().toUpperCase(),
                             path,
@@ -242,48 +261,12 @@ public final class OpenApiSamplerModel
                             mergedParameters,
                             operation.getRequestBody(),
                             operation
-                    );
-
-                    String key = operationKey(operationContext);
-                    if (!existingOperationKeys.add(key))
-                    {
-                        continue;
-                    }
-
-                    operations.add(operationContext);
+                    ));
                 }
             }
         }
 
-        operations.sort((a, b) -> {
-            int byPath = a.path().compareToIgnoreCase(b.path());
-            if (byPath != 0)
-            {
-                return byPath;
-            }
-            int byMethod = a.method().compareToIgnoreCase(b.method());
-            if (byMethod != 0)
-            {
-                return byMethod;
-            }
-            return a.serversAsString().compareToIgnoreCase(b.serversAsString());
-        });
-
-        recalculateIndexes();
-    }
-
-    private String operationKey(OperationContext operationContext)
-    {
-        if (operationContext == null)
-        {
-            return "";
-        }
-
-        return operationContext.method() + "|"
-                + operationContext.path() + "|"
-                + operationContext.operationId() + "|"
-                + operationContext.summary() + "|"
-                + operationContext.serversAsString();
+        return imported;
     }
 
     public synchronized List<OperationContext> filter(String query)
@@ -536,6 +519,21 @@ public final class OpenApiSamplerModel
         String preferred = Utils.coalesce(sourceLocation);
         if (Utils.nonBlank(preferred))
         {
+            if (Utils.looksLikeHttpUrl(preferred))
+            {
+                URI uri = URI.create(preferred);
+                if (uri.getHost() != null)
+                {
+                    String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+                    String userInfo = uri.getRawUserInfo() == null ? "" : uri.getRawUserInfo() + "@";
+                    int port = uri.getPort();
+                    int defaultPort = "http".equals(scheme) ? 80 : 443;
+                    String portSuffix = port < 0 || port == defaultPort ? "" : ":" + port;
+                    String path = uri.getRawPath().isEmpty() ? "/" : uri.getRawPath();
+                    String query = uri.getRawQuery() == null ? "" : "?" + uri.getRawQuery();
+                    return scheme + "://" + userInfo + uri.getHost().toLowerCase(Locale.ROOT) + portSuffix + path + query;
+                }
+            }
             return preferred;
         }
         return "source:" + Utils.coalesce(sourceLabel, "unknown");
@@ -589,6 +587,7 @@ public final class OpenApiSamplerModel
 
         sources.clear();
         sources.putAll(recalculatedSources);
+        fingerprintsBySource.keySet().retainAll(sources.keySet());
         serversBySource.clear();
         serversBySource.putAll(recalculatedServersBySource);
         recalculateAvailableServers();
@@ -608,6 +607,10 @@ public final class OpenApiSamplerModel
 
         availableServers.clear();
         availableServers.addAll(union);
+    }
+
+    record ImportResult(boolean updated, boolean unchanged, int operations)
+    {
     }
 
     public record OperationContext(

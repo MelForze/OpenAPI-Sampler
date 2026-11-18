@@ -53,10 +53,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Deque;
+import java.util.HexFormat;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -74,6 +77,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -89,7 +93,6 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
     private static final int MAX_SPEC_FETCH_ATTEMPTS = 24;
     private static final int MAX_FETCH_RETRIES = 3;
     private static final int FETCH_RETRY_BACKOFF_MS = 250;
-    private static final int MAX_CONCURRENT_URL_FETCHES = 1;
     private static final long RESPONSE_TIMEOUT_MS = 25_000L;
     private static final long PER_ATTEMPT_DEADLINE_MS = 30_000L;
     private static final int CONTEXT_PROBE_SIZE_BYTES = 16 * 1024;
@@ -220,7 +223,7 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         this.responsePreviewEditor = api.userInterface().createHttpResponseEditor(EditorOptions.READ_ONLY);
         this.responsePreviewEditor.setResponse(previewPlaceholderResponse());
         this.failedSummaryLabel = new JLabel("Load errors: none.");
-        this.copyFailedButton = new JButton("Copy failed URLs");
+        this.copyFailedButton = new JButton("Copy load errors");
         this.copyFailedButton.setEnabled(false);
         this.clearFailedButton = new JButton("Clear errors");
         this.clearFailedButton.setEnabled(false);
@@ -501,7 +504,8 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
     private void onLoadFromFile()
     {
         JFileChooser chooser = new JFileChooser();
-        chooser.setDialogTitle("Select OpenAPI / Swagger file");
+        chooser.setDialogTitle("Select OpenAPI / Swagger files");
+        chooser.setMultiSelectionEnabled(true);
         chooser.setFileFilter(new FileNameExtensionFilter("OpenAPI files (*.json, *.yaml, *.yml)", "json", "yaml", "yml"));
 
         int result = chooser.showOpenDialog(rootPanel);
@@ -510,12 +514,23 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
             return;
         }
 
-        Path path = chooser.getSelectedFile().toPath();
+        List<Path> paths = Arrays.stream(chooser.getSelectedFiles()).map(File::toPath).toList();
+        if (paths.isEmpty() && chooser.getSelectedFile() != null)
+        {
+            paths = List.of(chooser.getSelectedFile().toPath());
+        }
+        loadLocalFiles(paths);
+    }
 
-        runBackgroundLoad("Parsing OpenAPI file...", () -> {
-            String content = readSpecFileContent(path);
-            return parseSpec(content, path.getFileName().toString(), path.toUri().toString(), true);
-        }, "File load");
+    private void loadLocalFiles(List<Path> paths)
+    {
+        if (paths.isEmpty())
+        {
+            return;
+        }
+        List<String> locations = paths.stream().map(path -> path.toAbsolutePath().toString()).toList();
+        runBackgroundLoad("Importing OpenAPI files...", () -> loadSources(locations, "Importing"), "File import",
+                result -> showBatchLoadOutcome("File import", result, locations.size()));
     }
 
     private void fetchAndLoadFromUrl(String url)
@@ -549,56 +564,8 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
 
     private void runBackgroundUrlListLoad(Path listPath)
     {
-        if (disposed.get())
-        {
-            return;
-        }
-
-        if (loadingInProgress)
-        {
-            statusLabel.setText("OpenAPI loading is already in progress...");
-            return;
-        }
-
-        clearLoadErrors();
-        cancelRequested = false;
-        loadingInProgress = true;
-        progressLabel.setText("Progress: preparing URL list...");
-        setLoadingState(true, "Fetching OpenAPI specs from URL list (max concurrent fetches: "
-                + MAX_CONCURRENT_URL_FETCHES + ")...");
-
-        CompletableFuture
-                .supplyAsync(() -> {
-                    try
-                    {
-                        return fetchAndParseFromUrlList(listPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new CompletionException(ex);
-                    }
-                }, loadExecutor)
-                .whenComplete((result, throwable) -> SwingUtilities.invokeLater(() -> {
-                    if (disposed.get())
-                    {
-                        return;
-                    }
-                    loadingInProgress = false;
-                    cancelRequested = false;
-                    setLoadingState(false, null);
-
-                    if (throwable != null)
-                    {
-                        Throwable root = unwrap(throwable);
-                        progressLabel.setText("Progress: failed");
-                        registerLoadFailure("URL list", Utils.coalesce(root.getMessage(), root.getClass().getSimpleName()));
-                        logError("URL list load failed: " + root.getMessage(), toException(root));
-                        showError("URL list load error", "Unable to complete operation:\n" + root.getMessage());
-                        return;
-                    }
-
-                    applyUrlListLoadOutcome(result);
-                }));
+        runBackgroundLoad("Fetching OpenAPI specs from URL list...",
+                () -> fetchAndParseFromUrlList(listPath), "URL list load", this::applyUrlListLoadOutcome);
     }
 
     private UrlListLoadResult fetchAndParseFromUrlList(Path listPath) throws Exception
@@ -608,8 +575,6 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         {
             throw new IllegalStateException("No valid URLs found in file: " + listPath.getFileName());
         }
-
-        publishUrlListProgress(0, parsed.urls().size(), "Starting...");
 
         if (!parsed.normalizationNotes().isEmpty())
         {
@@ -632,55 +597,8 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
             }
         }
 
-        List<String> failures = new ArrayList<>();
-        int processed = 0;
-        int loadedSpecs = 0;
-        int addedOperations = 0;
-        boolean canceled = false;
-        for (String url : parsed.urls())
-        {
-            if (cancelRequested || disposed.get())
-            {
-                canceled = true;
-                break;
-            }
-
-            publishUrlListProgress(processed, parsed.urls().size(), "Fetching " + url);
-            try
-            {
-                ParseOutcome outcome = fetchAndParseFromUrl(url);
-                int added = applyParseOutcomeOnEdt(outcome);
-                loadedSpecs++;
-                addedOperations += added;
-            }
-            catch (Exception ex)
-            {
-                if (isCancellationError(ex))
-                {
-                    canceled = true;
-                    break;
-                }
-                String failure = url + " -> " + Utils.coalesce(ex.getMessage(), ex.getClass().getSimpleName());
-                failures.add(failure);
-                registerLoadFailure(url, Utils.coalesce(ex.getMessage(), ex.getClass().getSimpleName()));
-                logError("URL list source load failed", ex);
-            }
-            processed++;
-            publishUrlListProgress(processed, parsed.urls().size(), "Processed " + url);
-        }
-
-        return new UrlListLoadResult(
-                failures,
-                parsed.totalLines(),
-                parsed.urls().size(),
-                parsed.normalizedCount(),
-                parsed.skipNotes().size(),
-                listPath.getFileName().toString(),
-                processed,
-                loadedSpecs,
-                addedOperations,
-                canceled
-        );
+        return new UrlListLoadResult(listPath.getFileName().toString(), parsed.urls().size(),
+                loadSources(parsed.urls(), "Fetching"));
     }
 
     private UrlListParseResult parseUrlList(List<String> lines)
@@ -1168,7 +1086,8 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         {
             return false;
         }
-        return Utils.safeLower(Utils.coalesce(ex.getMessage())).contains("canceled by user");
+        return ex instanceof CancellationException || ex instanceof InterruptedException
+                || Utils.safeLower(Utils.coalesce(ex.getMessage())).contains("canceled by user");
     }
 
     private boolean isRetryableFetchError(IOException ex)
@@ -1787,49 +1706,7 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
 
     private void applyUrlListLoadOutcome(UrlListLoadResult result)
     {
-        replaceLoadFailures(result.failures());
-        int totalCount = model.operations().size();
-        int failed = result.failures().size();
-        String canceledSuffix = result.canceled() ? ", canceled" : "";
-
-        statusLabel.setText("URL list loaded (" + result.sourceLabel() + "): lines=" + result.totalLines()
-                + ", accepted=" + result.acceptedUrls()
-                + ", normalized=" + result.normalizedUrls()
-                + ", specs=" + result.loadedSpecs() + "/" + result.acceptedUrls()
-                + ", +" + result.addedOperations() + " operation(s), failed=" + failed
-                + ", skipped=" + result.skippedLines() + canceledSuffix + ".");
-        progressLabel.setText("Progress: " + result.processedUrls() + "/" + result.acceptedUrls()
-                + (result.canceled() ? " (canceled)" : " (done)"));
-        log("URL list load completed: source=" + result.sourceLabel()
-                + ", lines=" + result.totalLines()
-                + ", acceptedUrls=" + result.acceptedUrls()
-                + ", normalizedUrls=" + result.normalizedUrls()
-                + ", skippedLines=" + result.skippedLines()
-                + ", specsLoaded=" + result.loadedSpecs()
-                + ", processedUrls=" + result.processedUrls()
-                + ", addedOperations=" + result.addedOperations()
-                + ", failed=" + failed
-                + ", canceled=" + result.canceled()
-                + ", totalOperations=" + totalCount);
-
-        if (!result.failures().isEmpty())
-        {
-            int maxPreview = Math.min(5, result.failures().size());
-            for (int i = 0; i < maxPreview; i++)
-            {
-                log("URL list item failed: " + result.failures().get(i));
-            }
-            if (result.failures().size() > maxPreview)
-            {
-                log("URL list item failures omitted: +" + (result.failures().size() - maxPreview));
-            }
-        }
-        if (result.loadedSpecs() == 0 && !"saved-session".equals(result.sourceLabel()))
-        {
-            showError("URL list load result", "No OpenAPI specs were loaded. Check Event Log for item-level errors.");
-        }
-        persistLoadedSources();
-        persistUiState();
+        showBatchLoadOutcome("URL list (" + result.sourceLabel() + ")", result.batch(), result.total());
     }
 
     private ParseOutcome parseSpec(String rawSpec, String sourceLabel, String sourceLocation, boolean preferLocationParsing) throws Exception
@@ -1847,14 +1724,21 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
 
         OpenAPIV3Parser parser = new OpenAPIV3Parser();
         SwaggerParseResult parseResult = null;
+        String fingerprint = null;
 
         // Parse content first to avoid a second network pull when URL content is already fetched.
         if (Utils.nonBlank(rawSpec))
         {
             parseResult = parser.readContents(rawSpec, new ArrayList<>(), options);
+            if (parseResult != null && parseResult.getOpenAPI() != null)
+            {
+                fingerprint = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+                        .digest(rawSpec.getBytes(StandardCharsets.UTF_8)));
+            }
         }
 
         // Fallback to location parsing (supports relative external refs).
+        // Do not fingerprint the root text alone here since referenced files can change independently.
         if ((parseResult == null || parseResult.getOpenAPI() == null)
                 && preferLocationParsing
                 && Utils.nonBlank(sourceLocation)
@@ -1869,10 +1753,15 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
             throw new IllegalStateException(message);
         }
 
-        return new ParseOutcome(parseResult.getOpenAPI(), parseResult, sourceLabel, sourceLocation);
+        return new ParseOutcome(parseResult.getOpenAPI(), parseResult, sourceLabel, sourceLocation, fingerprint);
     }
 
     private void runBackgroundLoad(String statusMessage, CheckedSupplier<ParseOutcome> task, String actionLabel)
+    {
+        runBackgroundLoad(statusMessage, task, actionLabel, this::applyParseOutcome);
+    }
+
+    private <T> void runBackgroundLoad(String statusMessage, CheckedSupplier<T> task, String actionLabel, Consumer<T> onComplete)
     {
         if (disposed.get())
         {
@@ -1885,6 +1774,7 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
             return;
         }
 
+        clearLoadErrors();
         loadingInProgress = true;
         cancelRequested = false;
         progressLabel.setText("Progress: running...");
@@ -1906,48 +1796,66 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
                     {
                         return;
                     }
-                    loadingInProgress = false;
-                    cancelRequested = false;
-                    setLoadingState(false, null);
-
-                    if (throwable != null)
+                    try
                     {
-                        Throwable root = unwrap(throwable);
-                        if (isCancellationError(root))
+                        if (throwable != null)
                         {
-                            progressLabel.setText("Progress: canceled");
-                            statusLabel.setText(actionLabel + " canceled.");
-                            log(actionLabel + " canceled by user.");
-                            return;
+                            reportLoadError(actionLabel, unwrap(throwable));
                         }
-                        progressLabel.setText("Progress: failed");
-                        registerLoadFailure(actionLabel, Utils.coalesce(root.getMessage(), root.getClass().getSimpleName()));
-                        logError(actionLabel + " failed: " + root.getMessage(), toException(root));
-                        showError(actionLabel + " error", "Unable to complete operation:\n" + root.getMessage());
-                        return;
+                        else
+                        {
+                            progressLabel.setText("Progress: done");
+                            onComplete.accept(outcome);
+                        }
                     }
-
-                    progressLabel.setText("Progress: done");
-                    applyParseOutcome(outcome);
+                    catch (Exception ex)
+                    {
+                        reportLoadError(actionLabel, unwrap(ex));
+                    }
+                    finally
+                    {
+                        loadingInProgress = false;
+                        cancelRequested = false;
+                        setLoadingState(false, null);
+                    }
                 }));
     }
 
-    private int applyParseOutcome(ParseOutcome outcome)
+    private void reportLoadError(String actionLabel, Throwable root)
     {
-        if (disposed.get())
+        if (isCancellationError(root))
         {
-            return 0;
+            progressLabel.setText("Progress: canceled");
+            statusLabel.setText(actionLabel + " canceled.");
+            log(actionLabel + " canceled by user.");
+            return;
         }
-        int previousCount = model.operations().size();
-        model.load(outcome.openAPI(), outcome.sourceLocation(), outcome.sourceLabel());
+        progressLabel.setText("Progress: failed");
+        registerLoadFailure(actionLabel, Utils.coalesce(root.getMessage(), root.getClass().getSimpleName()));
+        logError(actionLabel + " failed: " + root.getMessage(), toException(root));
+        showError(actionLabel + " error", "Unable to complete operation:\n" + root.getMessage());
+    }
+
+    private OpenApiSamplerModel.ImportResult applyParseOutcome(ParseOutcome outcome)
+    {
+        checkLoadCanceled();
+        OpenApiSamplerModel.ImportResult result = model.load(
+                outcome.openAPI(), outcome.sourceLocation(), outcome.sourceLabel(), outcome.fingerprint());
+        if (result.unchanged())
+        {
+            String message = "Already loaded: " + outcome.sourceLabel() + ".";
+            statusLabel.setText(message);
+            log(message);
+            return result;
+        }
         refreshSourceSelector();
         refreshServerSelector();
         applyFilter();
 
         int totalCount = model.operations().size();
-        int addedCount = Math.max(0, totalCount - previousCount);
-        statusLabel.setText("Loaded from " + outcome.sourceLabel()
-                + ": +" + addedCount + " operation(s), total " + totalCount + ".");
+        String message = (result.updated() ? "Updated " : "Loaded ") + outcome.sourceLabel()
+                + ": " + result.operations() + " operation(s), total " + totalCount + ".";
+        statusLabel.setText(message);
 
         if (outcome.parseResult().getMessages() != null && !outcome.parseResult().getMessages().isEmpty())
         {
@@ -1957,25 +1865,25 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
             }
         }
 
-        log("Loaded operations: +" + addedCount + ", total=" + totalCount);
+        log(message);
         persistLoadedSources();
         persistUiState();
-        return addedCount;
+        return result;
     }
 
-    private int applyParseOutcomeOnEdt(ParseOutcome outcome) throws Exception
+    private OpenApiSamplerModel.ImportResult applyParseOutcomeOnEdt(ParseOutcome outcome) throws Exception
     {
         if (SwingUtilities.isEventDispatchThread())
         {
             return applyParseOutcome(outcome);
         }
 
-        java.util.concurrent.atomic.AtomicInteger addedCount = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicReference<OpenApiSamplerModel.ImportResult> imported = new AtomicReference<>();
         AtomicReference<Exception> callError = new AtomicReference<>();
         SwingUtilities.invokeAndWait(() -> {
             try
             {
-                addedCount.set(applyParseOutcome(outcome));
+                imported.set(applyParseOutcome(outcome));
             }
             catch (Exception ex)
             {
@@ -1986,7 +1894,7 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         {
             throw callError.get();
         }
-        return addedCount.get();
+        return imported.get();
     }
 
     private void setLoadingState(boolean loading, String statusText)
@@ -2011,10 +1919,18 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
 
         cancelActiveFetches();
         progressLabel.setText("Progress: cancel requested...");
-        statusLabel.setText("Cancellation requested. Waiting for current request to finish...");
+        statusLabel.setText("Cancellation requested. Finishing the current load step...");
     }
 
-    private void publishUrlListProgress(int processed, int total, String current)
+    private void checkLoadCanceled()
+    {
+        if (cancelRequested || disposed.get() || Thread.currentThread().isInterrupted())
+        {
+            throw new CancellationException("Canceled by user");
+        }
+    }
+
+    private void publishLoadProgress(int processed, int total, String current)
     {
         SwingUtilities.invokeLater(() -> {
             if (disposed.get())
@@ -2032,18 +1948,6 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         String normalizedReason = Utils.coalesce(reason, "unknown error");
         String line = normalizedSource + " -> " + normalizedReason;
         lastLoadFailures.add(line);
-        refreshFailedRequestsArea();
-    }
-
-    private void replaceLoadFailures(List<String> failures)
-    {
-        lastLoadFailures.clear();
-        if (failures != null)
-        {
-            failures.stream()
-                    .filter(Utils::nonBlank)
-                    .forEach(lastLoadFailures::add);
-        }
         refreshFailedRequestsArea();
     }
 
@@ -2227,113 +2131,74 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
     {
         List<String> sourcesToRestore = restoredSourceLocations == null ? List.of() : List.copyOf(restoredSourceLocations);
         restoredSourceLocations = List.of();
-        if (sourcesToRestore.isEmpty() || disposed.get() || loadingInProgress)
+        if (sourcesToRestore.isEmpty())
         {
             return;
         }
 
-        loadingInProgress = true;
-        cancelRequested = false;
-        progressLabel.setText("Progress: restoring saved sources...");
-        setLoadingState(true, "Restoring saved OpenAPI sources...");
-
-        CompletableFuture
-                .supplyAsync(() -> {
-                    try
-                    {
-                        return fetchAndParseFromPersistedSources(sourcesToRestore);
-                    }
-                    catch (Exception ex)
-                    {
-                        throw new CompletionException(ex);
-                    }
-                }, loadExecutor)
-                .whenComplete((result, throwable) -> SwingUtilities.invokeLater(() -> {
-                    if (disposed.get())
-                    {
-                        return;
-                    }
-                    loadingInProgress = false;
-                    cancelRequested = false;
-                    setLoadingState(false, null);
-
-                    if (throwable != null)
-                    {
-                        Throwable root = unwrap(throwable);
-                        progressLabel.setText("Progress: failed");
-                        logError("Saved source restore failed: " + root.getMessage(), toException(root));
-                        return;
-                    }
-
-                    progressLabel.setText("Progress: done");
-                    applyUrlListLoadOutcome(result);
-                    statusLabel.setText("Session restored: loaded " + result.loadedSpecs()
-                            + " source(s), failed " + result.failures().size() + ".");
-                }));
+        runBackgroundLoad("Restoring saved OpenAPI sources...", () -> loadSources(sourcesToRestore, "Restoring"),
+                "Saved source restore", result -> showBatchLoadOutcome("Session restore", result, sourcesToRestore.size()));
     }
 
-    private UrlListLoadResult fetchAndParseFromPersistedSources(List<String> sources) throws Exception
+    private BatchLoadResult loadSources(List<String> sources, String action)
     {
-        if (sources == null || sources.isEmpty())
-        {
-            return new UrlListLoadResult(List.of(), 0, 0, 0, 0, "saved-session", 0, 0, 0, false);
-        }
-
-        List<String> failures = new ArrayList<>();
         int processed = 0;
         int loadedSpecs = 0;
-        int addedOperations = 0;
-        boolean canceled = false;
+        int updatedSpecs = 0;
+        int unchangedSpecs = 0;
+        int failedSpecs = 0;
 
         for (String source : sources)
         {
-            if (cancelRequested || disposed.get())
-            {
-                canceled = true;
-                break;
-            }
-            publishUrlListProgress(processed, sources.size(), "Restoring " + source);
             try
             {
-                if (Utils.looksLikeHttpUrl(source))
+                checkLoadCanceled();
+                publishLoadProgress(processed, sources.size(), action + " " + source);
+                ParseOutcome outcome = Utils.looksLikeHttpUrl(source)
+                        ? fetchAndParseFromUrl(source) : parseFromLocalSource(source);
+                OpenApiSamplerModel.ImportResult imported = applyParseOutcomeOnEdt(outcome);
+                if (imported.unchanged())
                 {
-                    ParseOutcome outcome = fetchAndParseFromUrl(source);
-                    addedOperations += applyParseOutcomeOnEdt(outcome);
+                    unchangedSpecs++;
+                }
+                else if (imported.updated())
+                {
+                    updatedSpecs++;
                 }
                 else
                 {
-                    ParseOutcome outcome = parseFromLocalSource(source);
-                    addedOperations += applyParseOutcomeOnEdt(outcome);
+                    loadedSpecs++;
                 }
-                loadedSpecs++;
             }
             catch (Exception ex)
             {
                 if (isCancellationError(ex))
                 {
-                    canceled = true;
-                    break;
+                    if (ex instanceof InterruptedException)
+                    {
+                        Thread.currentThread().interrupt();
+                    }
+                    return new BatchLoadResult(processed, loadedSpecs, updatedSpecs, unchangedSpecs, failedSpecs, true);
                 }
-                failures.add(source + " -> " + Utils.coalesce(ex.getMessage(), ex.getClass().getSimpleName()));
+                failedSpecs++;
                 registerLoadFailure(source, Utils.coalesce(ex.getMessage(), ex.getClass().getSimpleName()));
-                logError("Saved source load failed", ex);
+                logError("Unable to load OpenAPI source " + source, ex);
             }
             processed++;
-            publishUrlListProgress(processed, sources.size(), "Restored " + source);
         }
 
-        return new UrlListLoadResult(
-                failures,
-                sources.size(),
-                sources.size(),
-                0,
-                0,
-                "saved-session",
-                processed,
-                loadedSpecs,
-                addedOperations,
-                canceled
-        );
+        return new BatchLoadResult(processed, loadedSpecs, updatedSpecs, unchangedSpecs, failedSpecs, false);
+    }
+
+    private void showBatchLoadOutcome(String label, BatchLoadResult result, int total)
+    {
+        String summary = label + ": loaded " + result.loadedSpecs() + ", updated " + result.updatedSpecs()
+                + ", unchanged " + result.unchangedSpecs() + ", failed " + result.failedSpecs()
+                + (result.canceled() ? " (canceled)." : ".");
+        statusLabel.setText(summary);
+        progressLabel.setText("Progress: " + result.processed() + "/" + total
+                + (result.canceled() ? " (canceled)" : " (done)"));
+        log(summary);
     }
 
     private ParseOutcome parseFromLocalSource(String source) throws Exception
@@ -2347,9 +2212,13 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         {
             path = Path.of(source);
         }
-        String content = readSpecFileContent(path);
-        String sourceLabel = path.getFileName() != null ? path.getFileName().toString() : path.toString();
-        return parseSpec(content, sourceLabel, path.toUri().toString(), true);
+        Path realPath = path.toRealPath();
+        if (!Files.isRegularFile(realPath))
+        {
+            throw new IOException("Expected a regular OpenAPI file");
+        }
+        String content = readSpecFileContent(realPath);
+        return parseSpec(content, path.getFileName().toString(), realPath.toUri().toString(), true);
     }
 
     private Throwable unwrap(Throwable throwable)
@@ -3693,21 +3562,17 @@ public final class OpenApiSamplerTab implements ContextMenuItemsProvider
         FetchResponse fetch(String url, long responseTimeoutMs, long perAttemptDeadlineMs, boolean followRedirects) throws Exception;
     }
 
-    private record ParseOutcome(OpenAPI openAPI, SwaggerParseResult parseResult, String sourceLabel, String sourceLocation)
+    private record ParseOutcome(OpenAPI openAPI, SwaggerParseResult parseResult, String sourceLabel, String sourceLocation,
+                                String fingerprint)
     {
     }
 
-    private record UrlListLoadResult(
-            List<String> failures,
-            int totalLines,
-            int acceptedUrls,
-            int normalizedUrls,
-            int skippedLines,
-            String sourceLabel,
-            int processedUrls,
-            int loadedSpecs,
-            int addedOperations,
-            boolean canceled)
+    private record UrlListLoadResult(String sourceLabel, int total, BatchLoadResult batch)
+    {
+    }
+
+    private record BatchLoadResult(int processed, int loadedSpecs, int updatedSpecs, int unchangedSpecs, int failedSpecs,
+                                   boolean canceled)
     {
     }
 

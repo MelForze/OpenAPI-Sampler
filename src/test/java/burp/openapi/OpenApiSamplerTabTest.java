@@ -20,9 +20,11 @@ import io.swagger.v3.oas.models.servers.Server;
 import io.swagger.v3.parser.core.models.SwaggerParseResult;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.swing.JComboBox;
 import javax.swing.JLabel;
+import javax.swing.SwingUtilities;
 import javax.swing.JTextField;
 import java.io.IOException;
 import java.lang.reflect.Field;
@@ -779,6 +781,65 @@ final class OpenApiSamplerTabTest
     }
 
     @Test
+    void fileBatchKeepsSuccessfulImportsAndSkipsUnchangedSources(@TempDir Path directory) throws Exception
+    {
+        TestApiFactory.ApiContext ctx = TestApiFactory.apiContext();
+        OpenApiSamplerTab tab = new OpenApiSamplerTab(ctx.api);
+        OpenApiSamplerModel model = (OpenApiSamplerModel) field(tab, "model");
+        Path json = Files.writeString(directory.resolve("users.json"), minimalJsonSpec("Users", "/users"));
+        Path yaml = Files.writeString(directory.resolve("orders.yaml"), """
+                openapi: 3.0.3
+                info: {title: Orders, version: '1.0'}
+                paths:
+                  /orders:
+                    get:
+                      responses:
+                        '200': {description: OK}
+                """);
+        Path invalid = Files.writeString(directory.resolve("invalid.json"), "not an OpenAPI specification");
+        Path aliasDirectory = Files.createDirectory(directory.resolve("alias"));
+        Path alias = aliasDirectory.resolve("..").resolve(json.getFileName());
+        try
+        {
+            loadFilesOnEdt(tab, List.of(json, invalid, yaml, alias));
+            assertTrue(waitForStatus(tab, text -> text.contains("loaded 2, updated 0, unchanged 1, failed 1")));
+            assertEquals(List.of("/orders", "/users"), model.operations().stream().map(OpenApiSamplerModel.OperationContext::path).toList());
+            assertEquals(2, model.availableSources().size());
+
+            assertEquals(1, model.replaceServer(List.of(model.operations().get(1)), "https://override.example"));
+            loadFilesOnEdt(tab, List.of(json, yaml));
+            assertTrue(waitForStatus(tab, text -> text.contains("loaded 0, updated 0, unchanged 2, failed 0")));
+            assertEquals(2, model.operations().size());
+            assertEquals(List.of("https://override.example"), model.operations().get(1).servers());
+
+            Files.writeString(json, minimalJsonSpec("Updated users", "/users-v2"));
+            loadFilesOnEdt(tab, List.of(json));
+            assertTrue(waitForStatus(tab, text -> text.contains("loaded 0, updated 1, unchanged 0, failed 0")));
+            assertEquals(List.of("/orders", "/users-v2"), model.operations().stream().map(OpenApiSamplerModel.OperationContext::path).toList());
+        }
+        finally
+        {
+            tab.dispose();
+        }
+    }
+
+    private void loadFilesOnEdt(OpenApiSamplerTab tab, List<Path> paths) throws Exception
+    {
+        Method loadFiles = OpenApiSamplerTab.class.getDeclaredMethod("loadLocalFiles", List.class);
+        loadFiles.setAccessible(true);
+        SwingUtilities.invokeAndWait(() -> {
+            try
+            {
+                loadFiles.invoke(tab, paths);
+            }
+            catch (ReflectiveOperationException ex)
+            {
+                throw new AssertionError(ex);
+            }
+        });
+    }
+
+    @Test
     void urlListLoadPublishesParsedSpecsIncrementally() throws Exception
     {
         CountDownLatch secondFetchStarted = new CountDownLatch(1);
@@ -822,7 +883,12 @@ final class OpenApiSamplerTabTest
 
             releaseSecondFetch.countDown();
             Object summary = result.get(2, TimeUnit.SECONDS);
-            assertEquals(2, recordValue(summary, "loadedSpecs"));
+            assertEquals(2, recordValue(recordValue(summary, "batch"), "loadedSpecs"));
+            assertEquals(2, model.operations().size());
+
+            Files.writeString(urlList, "https://ONE.example:443/openapi.json#spec\nhttps://two.example/openapi.json\n");
+            Object reimport = invoke(tab, "fetchAndParseFromUrlList", new Class<?>[]{Path.class}, urlList);
+            assertEquals(2, recordValue(recordValue(reimport, "batch"), "unchangedSpecs"));
             assertEquals(2, model.operations().size());
         }
         finally
@@ -830,6 +896,7 @@ final class OpenApiSamplerTabTest
             releaseSecondFetch.countDown();
             executor.shutdownNow();
             Files.deleteIfExists(urlList);
+            tab.dispose();
         }
     }
 
@@ -1342,15 +1409,6 @@ final class OpenApiSamplerTabTest
         {
             tab.dispose();
         }
-    }
-
-    @Test
-    void urlListConcurrencyLimitIsOne() throws Exception
-    {
-        Field limitField = OpenApiSamplerTab.class.getDeclaredField("MAX_CONCURRENT_URL_FETCHES");
-        limitField.setAccessible(true);
-        int value = limitField.getInt(null);
-        assertEquals(1, value);
     }
 
     @Test

@@ -47,10 +47,14 @@ target/openapi-sampler-2.2.1.jar
 ## Usage
 
 1. Open the `OpenAPI Sampler` tab.
-2. Load a spec from a file, URL, URL list, Swagger UI page, or Burp Target context menu.
+2. Use **Load from file** to select one or more JSON/YAML specs in the same dialog, or load specs from a URL, URL list, Swagger UI page, or the Burp Target context menu.
 3. Select source/server filters if needed.
 4. Select operations in the table.
 5. Use right-click actions to send, export, delete, or change server for selected operations.
+
+Files are imported one at a time in the background. A file that fails does not stop the rest of the selection.
+Reimporting unchanged content from the same file or URL skips it and keeps your table edits. If the spec changes,
+reimporting replaces that source's rows with the new definition. Separate files and URLs keep their own rows.
 
 URL fetches verify upstream TLS certificates. Specification bodies and local spec files are limited to 5 MiB.
 The Target context menu checks JSON/YAML Content-Types (including `+json`/`+yaml`) and inspects at most
